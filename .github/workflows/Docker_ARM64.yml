@@ -94,7 +94,7 @@ jobs:
         run: cd openwrt && ./scripts/feeds install -a
 
       - name: Install feeds
-        run: cd openwrt && ./scripts/feeds install -f -p helloworld shadowsocksr-libev
+        run: cd openwrt && rm -rf tmp && ./scripts/feeds install -f -p helloworld shadowsocksr-libev
 
       - name: Load custom configuration
         run: |
