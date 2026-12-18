@@ -1,0 +1,177 @@
+# 手动构建官方 OpenWrt x86/64 单网卡旁路由（Legacy BIOS + SquashFS）。
+# 只生成构建产物，不发布、不刷机。与原机器同时开机时必须隔离网络，避免地址冲突。
+# 不从现有机器导出文件。首次启动请在隔离网络设置 root 密码，另配 Mihomo、认证和订阅。
+name: OpenWrt ImageBuilder x86 BIOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # 升级时必须同时更新对应的 SHA256，不能只改版本号。
+      # https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums
+      OWRT: '25.12.6'
+      IB_SHA256: a792e29bd2233cda67a0823030bfb53c0b61fbb3836b2063e88adf89730d563b
+      # https://github.com/vernesong/OpenClash/releases/tag/v0.48.002
+      OC: '0.48.002'
+      OC_SHA256: f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b
+      ROOT_MIB: '1004'
+      BASE_PKGS: >-
+        luci-ssl luci luci-base luci-compat luci-app-firewall
+        luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn
+        -dnsmasq dnsmasq-full -ip-tiny ip-full
+        bash curl ca-bundle ruby ruby-yaml unzip
+        kmod-tun kmod-inet-diag kmod-nft-tproxy luci-app-openclash
+      # 可按需删减；删 LuCI 应用时一并删除相应的中文包。
+      EXTRA_PKGS: >-
+        qemu-ga htop bind-dig mtr-nojson tcpdump-mini
+        luci-app-nlbwmon luci-i18n-nlbwmon-zh-cn
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file libncurses-dev zlib1g-dev gawk git gettext \
+            libssl-dev xsltproc rsync wget unzip python3 python3-setuptools \
+            zstd curl ca-certificates perl bzip2 xz-utils qemu-utils squashfs-tools
+
+      - name: Verify ImageBuilder and OpenClash APK
+        run: |
+          set -euo pipefail
+          ib="openwrt-imagebuilder-${OWRT}-x86-64.Linux-x86_64.tar.zst"
+          apk="luci-app-openclash-${OC}.apk"
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+              --connect-timeout 20 --max-time 240 -o "$2" "$1"
+            printf '%s  %s\n' "$3" "$2" | sha256sum --check --strict -
+          }
+          fetch "https://downloads.openwrt.org/releases/${OWRT}/targets/x86/64/${ib}" "$ib" "$IB_SHA256"
+          fetch "https://github.com/vernesong/OpenClash/releases/download/v${OC}/${apk}" "$apk" "$OC_SHA256"
+          mkdir ib
+          tar --zstd -xf "$ib" -C ib --strip-components=1
+          test -f ib/Makefile
+          test -d ib/packages
+          mv "$apk" ib/packages/
+
+      - name: Build BIOS image with LAN DHCP and IPv6 announcements disabled
+        run: |
+          set -euo pipefail
+          cd ib
+          # Keep the existing MBR layout: 1 MiB alignment, 16 MiB boot, 1004 MiB root.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('target/linux/x86/image/Makefile')
+          s = p.read_text()
+          old = '\n\t\t256\nendef'
+          if s.count(old) != 1 or '$(SCRIPT_DIR)/gen_image_generic.sh' not in s:
+              raise SystemExit('Unrecognized x86 ImageBuilder recipe')
+          p.write_text(s.replace(old, '\n\t\t1024\nendef'))
+          PY
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/zzz-side-router <<'UCI'
+          #!/bin/sh
+          # Single NIC: OpenWrt x86 builds br-lan on eth0. Only seed a stock installation.
+          # Never replace a restored LAN or re-enable interception on a configured router.
+          case "$(uci -q get network.lan.ipaddr)" in
+              192.168.1.1|192.168.1.1/24) ;;
+              *) exit 0 ;;
+          esac
+          [ "$(uci -q get network.lan.device)" = 'br-lan' ] || exit 1
+          [ "$(uci -q get 'firewall.@zone[0].name')" = 'lan' ] || exit 1
+          uci -q set dhcp.lan.ignore='1' || exit 1
+          uci -q set dhcp.lan.dhcpv4='disabled' || exit 1
+          uci -q set dhcp.lan.dhcpv6='disabled' || exit 1
+          uci -q set dhcp.lan.ra='disabled' || exit 1
+          uci -q set dhcp.lan.ndp='hybrid' || exit 1
+          uci -q set 'firewall.@zone[0].masq=1' || exit 1
+          uci -q set 'firewall.@zone[0].forward=ACCEPT' || exit 1
+          uci -q set 'system.@system[0].zonename=Asia/Shanghai' || exit 1
+          uci -q set 'system.@system[0].timezone=CST-8' || exit 1
+          uci -q set network.lan.proto='static' || exit 1
+          uci -q delete network.lan.netmask || :
+          uci -q delete network.lan.ipaddr || exit 1
+          uci -q add_list network.lan.ipaddr='192.168.0.66/24' || exit 1
+          uci -q set network.lan.gateway='192.168.0.1' || exit 1
+          uci -q delete network.lan.dns || :
+          uci -q add_list network.lan.dns='223.5.5.5' || exit 1
+          # Do not replace an imported OpenClash profile, credentials or providers.
+          if [ -z "$(uci -q get openclash.config.config_path)" ] && [ "$(uci -q get openclash.config.enable)" != 1 ]; then
+              uci -q set openclash.config.enable='0' || exit 1
+              uci -q set openclash.config.operation_mode='fake-ip' || exit 1
+              uci -q set openclash.config.en_mode='fake-ip-mix' || exit 1
+              uci -q set openclash.config.enable_redirect_dns='0' || exit 1
+              uci -q set openclash.config.dns_port='7874' || exit 1
+              uci -q set openclash.config.core_type='Meta' || exit 1
+              uci -q set openclash.config.core_version='linux-amd64-v3' || exit 1
+              uci -q set openclash.config.ipv6_enable='0' || exit 1
+              uci -q set openclash.config.http_port='7890' || exit 1
+              uci -q set openclash.config.socks_port='7891' || exit 1
+              uci -q set openclash.config.proxy_port='7892' || exit 1
+              uci -q set openclash.config.mixed_port='7893' || exit 1
+              uci -q set openclash.config.tproxy_port='7895' || exit 1
+              uci -q set openclash.config.cn_port='9090' || exit 1
+              uci commit openclash || exit 1
+          fi
+          for cfg in dhcp firewall system network; do uci commit "$cfg" || exit 1; done
+          exit 0
+          UCI
+          chmod 755 files/etc/uci-defaults/zzz-side-router
+          make image PROFILE=generic ROOTFS_PARTSIZE="$ROOT_MIB" \
+            FILES="$PWD/files" DISABLED_SERVICES="odhcpd" \
+            PACKAGES="$BASE_PKGS $EXTRA_PKGS"
+
+      - name: Check packages, create VMDK, compare disk contents
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/out"
+          mkdir "$out"
+          cd ib/bin/targets/x86/64
+          stem="openwrt-${OWRT}-x86-64-generic-squashfs-combined"
+          test -s "$stem.img.gz"
+          cp "$stem.img.gz" "$out/"
+          manifests=( *.manifest )
+          test "${#manifests[@]}" -eq 1 && test -s "${manifests[0]}" || { echo 'Unexpected package manifest'; exit 1; }
+          cp "${manifests[0]}" "$out/packages.manifest"
+          cd "$out"
+          for pkg in luci-app-openclash dnsmasq-full firewall4 kmod-tun kmod-nft-tproxy qemu-ga luci-app-nlbwmon; do
+            grep -E "^${pkg}[[:space:]]" packages.manifest || { echo "Missing $pkg"; exit 1; }
+          done
+          if grep -qE '^(dnsmasq|luci-app-wol|luci-i18n-wol-zh-cn)[[:space:]]' packages.manifest; then exit 1; fi
+          raw="$RUNNER_TEMP/openwrt-x86.raw"
+          gzip -dc "$stem.img.gz" > "$raw"
+          python3 - "$raw" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as disk:
+              mbr = disk.read(512)
+              parts = [struct.unpack_from('<II', mbr, 446 + i * 16 + 8) for i in range(4)]
+              if mbr[510:] != b'\x55\xaa' or parts != [(2048, 32768), (36864, 2056192), (0, 0), (0, 0)]:
+                  raise SystemExit(f'Unexpected disk layout: {parts}')
+              disk.seek(parts[1][0] * 512)
+              if disk.read(4) != b'hsqs':
+                  raise SystemExit('Not a SquashFS root partition')
+              print('Verified BIOS MBR and SquashFS:', parts[:2])
+          PY
+          unsquashfs -cat -offset "$((36864 * 512))" "$raw" etc/uci-defaults/zzz-side-router > "$RUNNER_TEMP/init-check"
+          cmp "$RUNNER_TEMP/init-check" "$GITHUB_WORKSPACE/ib/files/etc/uci-defaults/zzz-side-router"
+          qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse "$raw" "$stem.vmdk"
+          qemu-img compare -f raw -F vmdk "$raw" "$stem.vmdk"
+          sha256sum "$stem.img.gz" "$stem.vmdk" packages.manifest > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Upload only the tested files, not the ImageBuilder workspace
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openwrt-${{ env.OWRT }}-x86-64-bios-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
