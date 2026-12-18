@@ -2,6 +2,7 @@
 # 只生成构建产物，不发布、不刷机。与原机器同时开机时必须隔离网络，避免地址冲突。
 # 不从现有机器导出文件。首次启动请在隔离网络设置 root 密码，另配 Mihomo、认证和订阅。
 name: OpenWrt ImageBuilder x86 BIOS
+run-name: OpenWrt x86 BIOS · side-router v2
 
 on:
   workflow_dispatch:
@@ -34,6 +35,7 @@ jobs:
       # 可按需删减；删 LuCI 应用时一并删除相应的中文包。
       EXTRA_PKGS: >-
         qemu-ga htop bind-dig mtr-nojson tcpdump-mini
+        zram-swap kmod-tcp-bbr kmod-nft-socket
         luci-app-nlbwmon luci-i18n-nlbwmon-zh-cn
     steps:
       - name: Install build tools
@@ -77,7 +79,9 @@ jobs:
               raise SystemExit('Unrecognized x86 ImageBuilder recipe')
           p.write_text(s.replace(old, '\n\t\t1024\nendef'))
           PY
-          mkdir -p files/etc/uci-defaults
+          mkdir -p files/etc/uci-defaults files/etc/sysctl.d
+          # The BBR package installs an autoload entry and 12-tcp-bbr.conf.
+          printf '%s\n' 'vm.swappiness=6' > files/etc/sysctl.d/90-side-router.conf
           cat > files/etc/uci-defaults/zzz-side-router <<'UCI'
           #!/bin/sh
           # Single NIC: OpenWrt x86 builds br-lan on eth0. Only seed a stock installation.
@@ -104,6 +108,20 @@ jobs:
           uci -q set network.lan.gateway='192.168.0.1' || exit 1
           uci -q delete network.lan.dns || :
           uci -q add_list network.lan.dns='223.5.5.5' || exit 1
+          uci -q set 'network.globals.packet_steering=1' || exit 1
+          # Preserve the LAN hostname, not the old distribution or credentials.
+          uci -q set 'system.@system[0].hostname=Kwrt' || exit 1
+          uci -q set 'system.@system[0].ttylogin=1' || exit 1
+          uci -q set 'dropbear.@dropbear[0].Interface=lan' || exit 1
+          # The release kernel ships LZO/LZO-RLE, not the vendor's Zstd backend.
+          uci -q set 'system.@system[0].zram_size_mb=325' || exit 1
+          uci -q set 'system.@system[0].zram_comp_algo=lzo-rle' || exit 1
+          # Keep upstream DNS protections. No private aliases or redirection overrides.
+          uci -q set 'dhcp.@dnsmasq[0].cachesize=10000' || exit 1
+          # Do not allow an offloaded flow to bypass transparent-proxy policy.
+          uci -q set 'firewall.@defaults[0].flow_offloading=0' || exit 1
+          uci -q set 'firewall.@defaults[0].flow_offloading_hw=0' || exit 1
+          for cfg in dhcp firewall system dropbear network; do uci commit "$cfg" || exit 1; done
           # Do not replace an imported OpenClash profile, credentials or providers.
           if [ -z "$(uci -q get openclash.config.config_path)" ] && [ "$(uci -q get openclash.config.enable)" != 1 ]; then
               uci -q set openclash.config.enable='0' || exit 1
@@ -122,7 +140,6 @@ jobs:
               uci -q set openclash.config.cn_port='9090' || exit 1
               uci commit openclash || exit 1
           fi
-          for cfg in dhcp firewall system network; do uci commit "$cfg" || exit 1; done
           exit 0
           UCI
           chmod 755 files/etc/uci-defaults/zzz-side-router
@@ -138,12 +155,15 @@ jobs:
           cd ib/bin/targets/x86/64
           stem="openwrt-${OWRT}-x86-64-generic-squashfs-combined"
           test -s "$stem.img.gz"
-          cp "$stem.img.gz" "$out/"
+          src="$stem.img.gz"
+          stem="openwrt-${OWRT}-v2-x86-64-generic-squashfs-combined"
+          cp "$src" "$out/$stem.img.gz"
           manifests=( *.manifest )
           test "${#manifests[@]}" -eq 1 && test -s "${manifests[0]}" || { echo 'Unexpected package manifest'; exit 1; }
           cp "${manifests[0]}" "$out/packages.manifest"
           cd "$out"
-          for pkg in luci-app-openclash dnsmasq-full firewall4 kmod-tun kmod-nft-tproxy qemu-ga luci-app-nlbwmon; do
+          for pkg in luci-app-openclash dnsmasq-full firewall4 kmod-tun kmod-nft-tproxy qemu-ga luci-app-nlbwmon \
+            kmod-e1000 ip-full ruby-yaml kmod-nft-socket kmod-tcp-bbr kmod-zram zram-swap; do
             grep -E "^${pkg}[[:space:]]" packages.manifest || { echo "Missing $pkg"; exit 1; }
           done
           if grep -qE '^(dnsmasq|luci-app-wol|luci-i18n-wol-zh-cn)[[:space:]]' packages.manifest; then exit 1; fi
@@ -163,6 +183,24 @@ jobs:
           PY
           unsquashfs -cat -offset "$((36864 * 512))" "$raw" etc/uci-defaults/zzz-side-router > "$RUNNER_TEMP/init-check"
           cmp "$RUNNER_TEMP/init-check" "$GITHUB_WORKSPACE/ib/files/etc/uci-defaults/zzz-side-router"
+          # Validate the final root filesystem, not just the list of packages.
+          offset=$((36864 * 512))
+          sqcat() { unsquashfs -cat -offset "$offset" "$raw" "$1"; }
+          sqcat etc/sysctl.d/90-side-router.conf > "$RUNNER_TEMP/vm.conf"
+          cmp "$RUNNER_TEMP/vm.conf" "$GITHUB_WORKSPACE/ib/files/etc/sysctl.d/90-side-router.conf"
+          sqcat etc/sysctl.d/12-tcp-bbr.conf | grep -Fx 'net.ipv4.tcp_congestion_control=bbr'
+          sqcat etc/modules.d/tcp-bbr | grep -Fx 'tcp_bbr'
+          sqcat etc/modules.d/20-zram | grep -Fx 'zram'
+          unsquashfs -ls -offset "$offset" "$raw" > "$RUNNER_TEMP/paths.txt"
+          for service in S15zram S19dropbear S99qemu-ga; do
+            grep -F "/etc/rc.d/$service" "$RUNNER_TEMP/paths.txt" || exit 1
+          done
+          if grep -Eq '/etc/rc.d/S[0-9]+odhcpd$|/etc/dropbear/(authorized_keys|dropbear_.*_host_key)$|/etc/openclash/config/[^/]+\.ya?ml$' "$RUNNER_TEMP/paths.txt"; then
+            echo 'Unexpected service or private provisioning files'; exit 1
+          fi
+          for mod in zram tcp_bbr tun e1000 nft_tproxy nft_socket; do
+            grep -E "/lib/modules/[^/]+/${mod}\.ko(\.[a-z0-9]+)?$" "$RUNNER_TEMP/paths.txt" || exit 1
+          done
           qemu-img convert -f raw -O vmdk -o subformat=monolithicSparse "$raw" "$stem.vmdk"
           qemu-img compare -f raw -F vmdk "$raw" "$stem.vmdk"
           sha256sum "$stem.img.gz" "$stem.vmdk" packages.manifest > SHA256SUMS
@@ -171,7 +209,7 @@ jobs:
       - name: Upload only the tested files, not the ImageBuilder workspace
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openwrt-${{ env.OWRT }}-x86-64-bios-${{ github.run_id }}-${{ github.run_attempt }}
+          name: openwrt-${{ env.OWRT }}-x86-64-bios-v2-${{ github.run_id }}-${{ github.run_attempt }}
           path: out/
           if-no-files-found: error
           retention-days: 14
