@@ -78,10 +78,32 @@ jobs:
           if s.count(old) != 1 or '$(SCRIPT_DIR)/gen_image_generic.sh' not in s:
               raise SystemExit('Unrecognized x86 ImageBuilder recipe')
           p.write_text(s.replace(old, '\n\t\t1024\nendef'))
+          # Patch the installed LuCI form before preparing the SquashFS root.
+          ib = Path('Makefile')
+          recipe = ib.read_text()
+          sequence = '\t$(MAKE) package_install\n\t$(MAKE) -s prepare_rootfs\n'
+          if recipe.count(sequence) != 1:
+              raise SystemExit('Unrecognized ImageBuilder installation sequence')
+          hook = '\tpython3 patch-luci-zram.py "$(TARGET_DIR)/www/luci-static/resources/view/system/system.js"\n'
+          ib.write_text(recipe.replace(sequence, sequence.replace('\n', '\n' + hook, 1)))
+          PY
+          cat > patch-luci-zram.py <<'PY'
+          from pathlib import Path
+          import sys
+          ui = Path(sys.argv[1])
+          source = ui.read_text()
+          # Without this choice a LuCI save can clear the configured compressor.
+          anchor = "o.value('lzo','lzo');"
+          option = "o.value('lzo-rle','lzo-rle');"
+          if source.count("'zram_comp_algo'") != 1 or source.count(anchor) != 1:
+              raise SystemExit('Check the LuCI zram form before building')
+          if option not in source:
+              ui.write_text(source.replace(anchor, anchor + option, 1))
           PY
           mkdir -p files/etc/uci-defaults files/etc/sysctl.d
           # The BBR package installs an autoload entry and 12-tcp-bbr.conf.
-          printf '%s\n' 'vm.swappiness=6' > files/etc/sysctl.d/90-side-router.conf
+          # Permit a 2 MiB nlbwmon receive buffer without raising the system-wide default.
+          printf '%s\n' 'vm.swappiness=6' 'net.core.rmem_max=2097152' > files/etc/sysctl.d/90-side-router.conf
           cat > files/etc/uci-defaults/zzz-side-router <<'UCI'
           #!/bin/sh
           # Single NIC: OpenWrt x86 builds br-lan on eth0. Only seed a stock installation.
@@ -116,12 +138,13 @@ jobs:
           # The release kernel ships LZO/LZO-RLE, not the vendor's Zstd backend.
           uci -q set 'system.@system[0].zram_size_mb=325' || exit 1
           uci -q set 'system.@system[0].zram_comp_algo=lzo-rle' || exit 1
+          uci -q set 'nlbwmon.@nlbwmon[0].netlink_buffer_size=2097152' || exit 1
           # Keep upstream DNS protections. No private aliases or redirection overrides.
           uci -q set 'dhcp.@dnsmasq[0].cachesize=10000' || exit 1
           # Do not allow an offloaded flow to bypass transparent-proxy policy.
           uci -q set 'firewall.@defaults[0].flow_offloading=0' || exit 1
           uci -q set 'firewall.@defaults[0].flow_offloading_hw=0' || exit 1
-          for cfg in dhcp firewall system dropbear network; do uci commit "$cfg" || exit 1; done
+          for cfg in dhcp firewall system dropbear nlbwmon network; do uci commit "$cfg" || exit 1; done
           # Do not replace an imported OpenClash profile, credentials or providers.
           if [ -z "$(uci -q get openclash.config.config_path)" ] && [ "$(uci -q get openclash.config.enable)" != 1 ]; then
               uci -q set openclash.config.enable='0' || exit 1
@@ -188,11 +211,16 @@ jobs:
           sqcat() { unsquashfs -cat -offset "$offset" "$raw" "$1"; }
           sqcat etc/sysctl.d/90-side-router.conf > "$RUNNER_TEMP/vm.conf"
           cmp "$RUNNER_TEMP/vm.conf" "$GITHUB_WORKSPACE/ib/files/etc/sysctl.d/90-side-router.conf"
+          grep -Fx 'net.core.rmem_max=2097152' "$RUNNER_TEMP/vm.conf"
+          grep -F 'nlbwmon.@nlbwmon[0].netlink_buffer_size=2097152' "$RUNNER_TEMP/init-check"
+          grep -F 'system.@system[0].zram_comp_algo=lzo-rle' "$RUNNER_TEMP/init-check"
+          sqcat www/luci-static/resources/view/system/system.js > "$RUNNER_TEMP/system.js"
+          grep -Fq "o.value('lzo-rle','lzo-rle');" "$RUNNER_TEMP/system.js"
           sqcat etc/sysctl.d/12-tcp-bbr.conf | grep -Fx 'net.ipv4.tcp_congestion_control=bbr'
           sqcat etc/modules.d/tcp-bbr | grep -Fx 'tcp_bbr'
           sqcat etc/modules.d/20-zram | grep -Fx 'zram'
           unsquashfs -ls -offset "$offset" "$raw" > "$RUNNER_TEMP/paths.txt"
-          for service in S15zram S19dropbear S99qemu-ga; do
+          for service in S15zram S19dropbear S60nlbwmon S99qemu-ga; do
             grep -F "/etc/rc.d/$service" "$RUNNER_TEMP/paths.txt" || exit 1
           done
           if grep -Eq '/etc/rc.d/S[0-9]+odhcpd$|/etc/dropbear/(authorized_keys|dropbear_.*_host_key)$|/etc/openclash/config/[^/]+\.ya?ml$' "$RUNNER_TEMP/paths.txt"; then
