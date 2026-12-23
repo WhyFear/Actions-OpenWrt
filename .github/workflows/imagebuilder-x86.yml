@@ -6,6 +6,12 @@ run-name: OpenWrt x86 BIOS · side-router v2
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'OpenWrt 版本（留空自动选官方最新稳定版；或填 25.12.7 等正式版，需 25.12+ APK）'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -18,10 +24,6 @@ jobs:
       run:
         shell: bash
     env:
-      # 升级时必须同时更新对应的 SHA256，不能只改版本号。
-      # https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/sha256sums
-      OWRT: '25.12.6'
-      IB_SHA256: a792e29bd2233cda67a0823030bfb53c0b61fbb3836b2063e88adf89730d563b
       # https://github.com/vernesong/OpenClash/releases/tag/v0.48.002
       OC: '0.48.002'
       OC_SHA256: f7ebbd43f9be15c5e6df26e5d0c03d50d0bb8f7fa4cc0d2c2bf048b08c0b155b
@@ -38,6 +40,39 @@ jobs:
         zram-swap kmod-tcp-bbr kmod-nft-socket
         luci-app-nlbwmon luci-i18n-nlbwmon-zh-cn
     steps:
+      - name: Resolve OpenWrt release and official ImageBuilder SHA256
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          base=https://downloads.openwrt.org
+          get_metadata() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+              --connect-timeout 15 --max-time 60 -o "$2" "$1"
+          }
+          if [[ -z "$REQUESTED_VERSION" ]]; then
+            get_metadata "$base/.versions.json" "$RUNNER_TEMP/versions.json"
+          fi
+          version=$(python3 - "$RUNNER_TEMP/versions.json" <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          version = os.environ['REQUESTED_VERSION'] or json.loads(Path(sys.argv[1]).read_text())['stable_version']
+          if not isinstance(version, str) or not re.fullmatch(r'[0-9]{2}\.[0-9]{2}\.[0-9]+', version):
+              sys.exit('Expected a final OpenWrt release, e.g. 25.12.7')
+          if tuple(map(int, version.split('.')[:2])) < (25, 12):
+              sys.exit('This workflow requires the APK-based ImageBuilder (25.12 or later)')
+          print(version)
+          PY
+          )
+          ib="openwrt-imagebuilder-${version}-x86-64.Linux-x86_64.tar.zst"
+          url="$base/releases/$version/targets/x86/64/sha256sums"
+          get_metadata "$url" "$RUNNER_TEMP/sha256sums"
+          digest=$(awk -v file="$ib" 'NF == 2 && ($2 == "*" file || $2 == file) {print $1}' "$RUNNER_TEMP/sha256sums")
+          # Reject missing, duplicated or malformed entries before downloading the archive.
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid or ambiguous checksum for $ib"; exit 1; }
+          printf 'OWRT=%s\nIB_SHA256=%s\n' "$version" "$digest" >> "$GITHUB_ENV"
+          printf 'OpenWrt **%s** · [ImageBuilder SHA256](%s): `%s`\n' "$version" "$url" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install build tools
         run: |
           set -euo pipefail
